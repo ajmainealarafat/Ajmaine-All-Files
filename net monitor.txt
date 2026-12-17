@@ -1,0 +1,615 @@
+<#
+.SYNOPSIS
+    Gaming Network & Hotspot Telemetry Monitor - PRO v4.0
+.NOTES
+    Author : Ajmaine Al Arafat
+    Run    : powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NetMonitorPro.ps1
+    Needs  : Windows 10/11, Windows PowerShell 5.1, window size 80x32 or larger
+#>
+
+#region Config
+$Config = @{
+    RouterFallback = '192.168.0.1'
+    Internet       = @(
+        @{ Name = 'Google DNS'; Address = '8.8.8.8' }
+        @{ Name = 'Cloudflare'; Address = '1.1.1.1' }
+    )
+    RouterLimit = 30;  InternetLimit = 80
+    IntervalMs  = 1000; TimeoutMs = 1000; HistorySize = 120
+    AutoHotspot = $true; HotspotCheckSec = 10; HotspotCooldownSec = 30
+    AutoTrace   = $true; TraceAfterSpikes = 3; TraceCooldownSec = 180
+}
+#endregion
+
+#region Init
+$ErrorActionPreference = 'SilentlyContinue'
+if ($Host.Name -like '*ISE*') { Write-Host 'Please run in PowerShell console or Windows Terminal, not ISE.'; return }
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$Host.UI.RawUI.WindowTitle = 'Network Telemetry Monitor PRO v4.0'
+try {
+    Add-Type -Namespace NetMon -Name Con -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern System.IntPtr GetStdHandle(int h);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(System.IntPtr h, out uint m);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(System.IntPtr h, uint m);
+'@
+    $hOut = [NetMon.Con]::GetStdHandle(-11); $mode = [uint32]0
+    [void][NetMon.Con]::GetConsoleMode($hOut, [ref]$mode)
+    [void][NetMon.Con]::SetConsoleMode($hOut, ($mode -bor 4))
+} catch {}
+
+$BaseDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$LogDir  = Join-Path $BaseDir 'NetMonitorLogs'
+$null = New-Item -ItemType Directory -Path $LogDir -Force
+$LogFile = Join-Path $LogDir 'events.log'
+
+$Esc = [char]27
+$Gl = @{}
+@{ H=0x2550; V=0x2551; TL=0x2554; TR=0x2557; BL=0x255A; BR=0x255D; ML=0x2560; MR=0x2563
+   Dot=0x25CF; X=0x00D7; Mid=0x00B7; Full=0x2588; Shade=0x2591; Down=0x2193; Up=0x2191 }.GetEnumerator() |
+    ForEach-Object { $Gl[$_.Key] = [string][char]$_.Value }
+$codes = if ($env:WT_SESSION) { 0x2581..0x2588 } else { 0x5F,0x5F,0x2584,0x2584,0x2584,0x2588,0x2588,0x2588 }
+$Bars = @($codes | ForEach-Object { [string][char]$_ })
+$Pal = @{
+    cyan='38;5;51'; teal='38;5;37'; green='38;5;46'; yellow='38;5;220'; orange='38;5;208'
+    red='38;5;196'; gray='38;5;246'; dim='38;5;240'; white='38;5;255'; magenta='38;5;213'
+    tab='38;5;16;48;5;51'; live='38;5;16;48;5;46'; paused='38;5;16;48;5;220'
+}
+$IW = 76
+#endregion
+
+#region Render helpers
+function C([string]$Text, [string]$Color = 'white', [switch]$Bold) {
+    $b = if ($Bold) { '1;' } else { '' }
+    "$Esc[$b$($Pal[$Color])m$Text$Esc[0m"
+}
+function Plain([string]$s) { $s -replace "$Esc\[[0-9;]*m", '' }
+function Clean($s) { ("$s" -replace '[\uD800-\uDFFF\u2600-\u27BF\uFE0F\u200D]', '').Trim() }
+function Fit([string]$s, [int]$n) { if ($s.Length -gt $n) { $s.Substring(0, $n - 2) + '..' } else { $s } }
+function Row([string]$s = '') {
+    $len = (Plain $s).Length
+    if ($len -gt $IW) { $s = Fit (Plain $s) $IW; $len = $s.Length }
+    (C $Gl.V teal) + ' ' + $s + (' ' * ($IW - $len)) + ' ' + (C $Gl.V teal)
+}
+function Edge($l, $r) { C ($l + ($Gl.H * ($IW + 2)) + $r) teal }
+function Section([string]$name) {
+    (C ($Gl.ML + $Gl.H + ' ') teal) + (C $name cyan -Bold) + (C (' ' + ($Gl.H * ($IW - 1 - $name.Length)) + $Gl.MR) teal)
+}
+function Field([string]$label, $value, [string]$color = 'white') {
+    Row ((C ('{0,-12}' -f $label) gray) + (C (Fit "$value" 63) $color))
+}
+function MsColor($ms, $limit) {
+    if ($null -eq $ms) { 'dim' } elseif ($ms -le $limit * 0.6) { 'green' } elseif ($ms -le $limit) { 'yellow' }
+    elseif ($ms -le $limit * 1.5) { 'orange' } else { 'red' }
+}
+function Ms($v) { if ($null -eq $v) { '--' } elseif ($v -lt 1) { '<1ms' } else { '{0:N0}ms' -f $v } }
+function Speed([double]$v) { if ($v -ge 1) { '{0:N2} Mbps' -f $v } else { '{0:N0} Kbps' -f ($v * 1000) } }
+function Spark($values, [int]$width, [double]$max, [double]$limit) {
+    $arr = @($values)
+    if ($arr.Count -gt $width) { $arr = @($arr[($arr.Count - $width)..($arr.Count - 1)]) }
+    $out = C ($Gl.Mid * ($width - $arr.Count)) dim
+    foreach ($v in $arr) {
+        if ($v -lt 0) { $out += C $Gl.X red; continue }
+        $i = [int][Math]::Min(7, [Math]::Floor($v / [Math]::Max($max, 0.001) * 8))
+        $col = if ($limit -gt 0) { MsColor $v $limit } else { 'cyan' }
+        $out += C $Bars[$i] $col
+    }
+    $out
+}
+#endregion
+
+#region Logging
+$Events = New-Object System.Collections.Generic.List[object]
+function Log([string]$msg, [string]$color = 'white') {
+    $now = Get-Date
+    Add-Content -Path $LogFile -Value ('[{0:yyyy-MM-dd HH:mm:ss}] {1}' -f $now, $msg) -Encoding UTF8
+    $Events.Insert(0, @{ Time = $now.ToString('HH:mm:ss'); Msg = $msg; Color = $color })
+    while ($Events.Count -gt 5) { $Events.RemoveAt(5) }
+}
+$script:CsvDay = ''; $script:Csv = $null
+function Write-Csv {
+    $day = Get-Date -Format 'yyyy-MM-dd'
+    try {
+        if ($day -ne $script:CsvDay) {
+            if ($script:Csv) { $script:Csv.Dispose() }
+            $path = Join-Path $LogDir "ping_$day.csv"
+            $new = -not (Test-Path $path)
+            $script:Csv = New-Object IO.StreamWriter($path, $true)
+            $script:Csv.AutoFlush = $true
+            if ($new) { $script:Csv.WriteLine('Time,Router,GoogleDNS,Cloudflare,DownMbps,UpMbps') }
+            $script:CsvDay = $day
+        }
+        $vals = @($script:Targets | ForEach-Object { "$($_.Last)" })
+        $script:Csv.WriteLine(((@((Get-Date -Format 'HH:mm:ss')) + $vals + @(('{0:F2}' -f $Net.Down), ('{0:F2}' -f $Net.Up))) -join ','))
+    } catch {}
+}
+#endregion
+
+#region Targets and ping
+function New-Target($name, $address, $limit) {
+    @{ Name=$name; Address=$address; Limit=$limit; Last=$null; Prev=$null; Sent=0; Lost=0; Jitter=0.0
+       Streak=0; High=0; Down=$false; History=(New-Object System.Collections.Generic.List[double]) }
+}
+function Reset-Targets {
+    $script:Targets = @(New-Target 'Router' $Net.Gateway $Config.RouterLimit) +
+        @($Config.Internet | ForEach-Object { New-Target $_.Name $_.Address $Config.InternetLimit })
+}
+function Update-Target($t, $ms) {
+    $t.Sent++; $t.Last = $ms
+    if ($null -eq $ms) {
+        $t.Lost++; $t.Streak++; $t.History.Add(-1)
+        if ($t.Streak -eq 3) { $t.Down = $true; Log "$($t.Name) not responding" red }
+    } else {
+        if ($t.Down) { Log "$($t.Name) recovered" green }
+        $t.Down = $false; $t.Streak = 0
+        if ($null -ne $t.Prev) { $t.Jitter += ([Math]::Abs($ms - $t.Prev) - $t.Jitter) / 16 }
+        $t.Prev = $ms; $t.History.Add($ms)
+        if ($ms -gt $t.Limit) {
+            $t.High++
+            if ($t.High -eq 1) { Log "$($t.Name) spike ${ms}ms" yellow }
+        } else { $t.High = 0 }
+    }
+    while ($t.History.Count -gt $Config.HistorySize) { $t.History.RemoveAt(0) }
+}
+function Invoke-PingRound {
+    $work = foreach ($t in $script:Targets) {
+        $p = New-Object Net.NetworkInformation.Ping
+        $task = $null
+        try { $task = $p.SendPingAsync([string]$t.Address, [int]$Config.TimeoutMs) } catch {}
+        @{ T=$t; P=$p; Task=$task }
+    }
+    foreach ($w in $work) {
+        $ms = $null
+        try {
+            if ($w.Task.Wait($Config.TimeoutMs + 500) -and $w.Task.Result.Status -eq 'Success') { $ms = [double]$w.Task.Result.RoundtripTime }
+        } catch {}
+        $w.P.Dispose()
+        Update-Target $w.T $ms
+    }
+}
+function Stats($t) {
+    $ok = @($t.History | Where-Object { $_ -ge 0 } | Sort-Object)
+    $s = @{ Avg=$null; P95=$null; Loss=0.0 }
+    if ($t.History.Count) { $s.Loss = ($t.History.Count - $ok.Count) * 100 / $t.History.Count }
+    if ($ok.Count) {
+        $s.Avg = ($ok | Measure-Object -Average).Average
+        $s.P95 = $ok[[int][Math]::Ceiling(($ok.Count - 1) * 0.95)]
+    }
+    $s
+}
+function Primary {
+    $alive = @($script:Targets[1..2] | Where-Object { -not $_.Down })
+    if ($alive.Count) { $alive[-1] } else { $script:Targets[1] }
+}
+function Diagnose {
+    $r = $script:Targets[0]; $inet = @($script:Targets[1..2])
+    if ($r.Sent -eq 0) { return @('Collecting data...', 'gray') }
+    $down = @($inet | Where-Object { $_.Down })
+    if ($down.Count -eq 2) {
+        if ($r.Down) { return @('Router unreachable - check Wi-Fi or LAN cable', 'red') }
+        return @('Router OK but internet down - ISP side problem', 'red')
+    }
+    if ($r.Down) { return @('Internet OK; router just ignores ping', 'yellow') }
+    if ($r.Last -gt $r.Limit) { return @('Local lag - Wi-Fi interference or busy LAN', 'orange') }
+    if (@($inet | Where-Object { $_.Last -gt $_.Limit }).Count -eq 2) { return @('Both servers slow - ISP congestion likely', 'orange') }
+    if ($down.Count -eq 1) { return @("Only $($down[0].Name) fails - internet is fine", 'yellow') }
+    if ((Primary).Jitter -gt 15) { return @('High jitter - expect rubber-banding', 'yellow') }
+    @('All systems nominal - ready for gaming', 'green')
+}
+#endregion
+
+#region Adapter, bandwidth
+$Net = @{ Id=$null; Name='-'; Type='-'; Link=0; IP='-'; Gateway=$Config.RouterFallback; Dns=@()
+          Down=0.0; Up=0.0; Rx=0; Tx=0; Clock=[Diagnostics.Stopwatch]::StartNew()
+          DownHist=(New-Object System.Collections.Generic.List[double])
+          UpHist=(New-Object System.Collections.Generic.List[double]) }
+function Update-Adapter {
+    $found = $null
+    foreach ($n in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ($n.OperationalStatus -ne 'Up' -or $n.NetworkInterfaceType -eq 'Loopback') { continue }
+        $p = $n.GetIPProperties()
+        $gw = @($p.GatewayAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' -and "$($_.Address)" -ne '0.0.0.0' })
+        if (-not $gw.Count) { continue }
+        $item = @{ Nic=$n; Props=$p; Gw="$($gw[0].Address)" }
+        if (-not $found) { $found = $item }
+        if ("$($n.NetworkInterfaceType)" -match 'Ethernet|Wireless80211' -and $n.Description -notmatch 'Virtual|VPN|Hyper-V|TAP') { $found = $item; break }
+    }
+    if (-not $found) { $Net.Id = $null; $Net.Name = 'Not connected'; $Net.Type = '-'; $Net.IP = '-'; return }
+    $n = $found.Nic; $p = $found.Props
+    if ($Net.Id -ne $n.Id) { $Net.Id = $n.Id; $Net.Rx = 0; $Net.Tx = 0; Log "Adapter: $($n.Name)" cyan }
+    $Net.Name = $n.Name; $Net.Type = "$($n.NetworkInterfaceType)"; $Net.Link = $n.Speed / 1e6
+    $Net.IP = "$(@($p.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' })[0].Address)"
+    $Net.Dns = @($p.DnsAddresses | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { "$_" })
+    if ($Net.Gateway -ne $found.Gw) {
+        $Net.Gateway = $found.Gw
+        if ($script:Targets) { $script:Targets[0] = New-Target 'Router' $found.Gw $Config.RouterLimit }
+        Log "Gateway: $($found.Gw)" cyan
+    }
+}
+function Update-Bandwidth {
+    $n = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.Id -eq $Net.Id })[0]
+    $sec = $Net.Clock.Elapsed.TotalSeconds; $Net.Clock.Restart()
+    $Net.Down = 0.0; $Net.Up = 0.0
+    if ($n) {
+        $s = $n.GetIPv4Statistics()
+        if ($Net.Rx -gt 0 -and $sec -gt 0) {
+            $Net.Down = [Math]::Max([double]0, ($s.BytesReceived - $Net.Rx) * 8 / 1e6 / $sec)
+            $Net.Up = [Math]::Max([double]0, ($s.BytesSent - $Net.Tx) * 8 / 1e6 / $sec)
+        }
+        $Net.Rx = $s.BytesReceived; $Net.Tx = $s.BytesSent
+    }
+    $Net.DownHist.Add($Net.Down); $Net.UpHist.Add($Net.Up)
+    while ($Net.DownHist.Count -gt 60) { $Net.DownHist.RemoveAt(0); $Net.UpHist.RemoveAt(0) }
+}
+#endregion
+
+#region Background workers (never block the dashboard)
+$Jobs = @{}
+$HotspotWork = {
+    param($action)
+    try {
+        $ErrorActionPreference = 'Stop'
+        Add-Type -AssemblyName System.Runtime.WindowsRuntime
+        $null = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager, Windows.Networking.NetworkOperators, ContentType=WindowsRuntime]
+        $null = [Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType=WindowsRuntime]
+        $profile0 = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
+        if (-not $profile0) { return @{ State='NO INTERNET' } }
+        $m = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($profile0)
+        $result = $null
+        if ($action -ne 'check') {
+            $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+                $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+                $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+            $op = if ($action -eq 'start') { $m.StartTetheringAsync() } else { $m.StopTetheringAsync() }
+            $type = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]
+            $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op))
+            $result = if ($task.Wait(15000)) { "$($task.Result.Status)" } else { 'Timeout' }
+        }
+        $ssid = '-'; $band = 'Auto'
+        try { $cfg = $m.GetCurrentAccessPointConfiguration(); $ssid = $cfg.Ssid; $band = "$($cfg.Band)" } catch {}
+        @{ State="$($m.TetheringOperationalState)".ToUpper(); Ssid=$ssid; Band=$band
+           Clients=$m.ClientCount; Max=$m.MaxClientCount; Result=$result }
+    } catch { @{ State='UNAVAILABLE' } }
+}
+$WifiWork = {
+    $text = (netsh wlan show interfaces) -join "`n"
+    $o = @{}
+    foreach ($k in 'SSID','Signal','Channel','Radio type','Band','Receive rate (Mbps)','Transmit rate (Mbps)') {
+        $m = [regex]::Match($text, '(?m)^\s*' + [regex]::Escape($k) + '\s*:\s*(.+?)\s*$')
+        if ($m.Success) { $o[$k] = $m.Groups[1].Value }
+    }
+    $o
+}
+$TraceWork = {
+    param($target)
+    $ping = New-Object Net.NetworkInformation.Ping
+    $buf = New-Object byte[] 32
+    $hops = @()
+    foreach ($ttl in 1..20) {
+        $opt = New-Object Net.NetworkInformation.PingOptions($ttl, $true)
+        $times = @(); $ip = '*'; $done = $false
+        foreach ($i in 1..3) {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            try { $r = $ping.Send($target, 800, $buf, $opt) } catch { continue }
+            $sw.Stop()
+            if ("$($r.Status)" -match '^(Success|TtlExpired)$') {
+                $times += $sw.Elapsed.TotalMilliseconds; $ip = "$($r.Address)"
+                if ("$($r.Status)" -eq 'Success') { $done = $true }
+            }
+        }
+        $avg = if ($times.Count) { ($times | Measure-Object -Average).Average } else { $null }
+        $hops += @{ Hop=$ttl; IP=$ip; Ms=$avg; Ok=$times.Count }
+        if ($done) { break }
+    }
+    @{ Hops=$hops; Target=$target; Time=(Get-Date -Format 'HH:mm:ss') }
+}
+$DnsWork = {
+    param($servers)
+    $rows = foreach ($server in $servers) {
+        $times = @(); $fail = 0; $id = 100
+        foreach ($name in 'google.com','facebook.com','youtube.com','google.com','facebook.com','youtube.com') {
+            $id++
+            $udp = New-Object Net.Sockets.UdpClient
+            try {
+                $q = [Collections.Generic.List[byte]]([byte[]](0, $id, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                foreach ($label in $name.Split('.')) { $q.Add($label.Length); $q.AddRange([Text.Encoding]::ASCII.GetBytes($label)) }
+                $q.AddRange([byte[]](0, 0, 1, 0, 1))
+                $udp.Client.ReceiveTimeout = 1500
+                $udp.Connect($server, 53)
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                $null = $udp.Send($q.ToArray(), $q.Count)
+                $ep = New-Object Net.IPEndPoint([Net.IPAddress]::Any, 0)
+                $reply = $udp.Receive([ref]$ep)
+                if ($reply[1] -eq $id) { $times += $sw.Elapsed.TotalMilliseconds } else { $fail++ }
+            } catch { $fail++ } finally { $udp.Close() }
+        }
+        $sorted = @($times | Sort-Object)
+        $med = if ($sorted.Count) { $sorted[[int][Math]::Floor($sorted.Count / 2)] } else { $null }
+        @{ Server=$server; Ms=$med; Fail=$fail; Sort=$(if ($null -ne $med) { $med } else { 99999 }) }
+    }
+    @{ Rows=@($rows | Sort-Object { $_.Sort }) }
+}
+$BloatWork = {
+    param($nicId)
+    try {
+        Add-Type -AssemblyName System.Net.Http
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        [Net.ServicePointManager]::DefaultConnectionLimit = 16
+        [Net.ServicePointManager]::Expect100Continue = $false
+        $ping = New-Object Net.NetworkInformation.Ping
+        function Bytes($up) {
+            $n = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.Id -eq $nicId }
+            $s = $n.GetIPv4Statistics()
+            if ($up) { $s.BytesSent } else { $s.BytesReceived }
+        }
+        function Phase($mode) {
+            $client = New-Object Net.Http.HttpClient
+            $body = New-Object byte[] 1048576
+            $tasks = New-Object object[] 4
+            $pings = @(); $before = Bytes ($mode -eq 'up'); $clock = [Diagnostics.Stopwatch]::StartNew()
+            while ($clock.Elapsed.TotalSeconds -lt 8) {
+                if ($mode -ne 'idle') {
+                    foreach ($i in 0..3) {
+                        if ($null -eq $tasks[$i] -or $tasks[$i].IsCompleted) {
+                            if ($mode -eq 'down') { $tasks[$i] = $client.GetByteArrayAsync('https://speed.cloudflare.com/__down?bytes=10000000') }
+                            else { $tasks[$i] = $client.PostAsync('https://speed.cloudflare.com/__up', (New-Object Net.Http.ByteArrayContent(,$body))) }
+                        }
+                    }
+                }
+                try { $r = $ping.Send('1.1.1.1', 2000); if ("$($r.Status)" -eq 'Success') { $pings += $r.RoundtripTime } } catch {}
+                Start-Sleep -Milliseconds 200
+            }
+            $mbps = ((Bytes ($mode -eq 'up')) - $before) * 8 / 1e6 / $clock.Elapsed.TotalSeconds
+            $client.CancelPendingRequests(); $client.Dispose()
+            if (-not $pings.Count) { throw 'no ping reply' }
+            @{ Ms=($pings | Measure-Object -Average).Average; Mbps=$mbps }
+        }
+        $idle = Phase 'idle'; $dl = Phase 'down'; $ul = Phase 'up'
+        if ($dl.Mbps -lt 0.2 -or $ul.Mbps -lt 0.05) { throw 'load could not be generated' }
+        $add = [Math]::Max(0, [Math]::Max($dl.Ms, $ul.Ms) - $idle.Ms)
+        $grade = if ($add -lt 5) {'A+'} elseif ($add -lt 30) {'A'} elseif ($add -lt 60) {'B'} elseif ($add -lt 200) {'C'} elseif ($add -lt 400) {'D'} else {'F'}
+        @{ Idle=$idle.Ms; Down=$dl; Up=$ul; Add=$add; Grade=$grade; Time=(Get-Date -Format 'HH:mm:ss') }
+    } catch { @{ Error="$($_.Exception.Message)" } }
+}
+
+function Start-Work($name, $code, $argument) {
+    if ($Jobs.ContainsKey($name)) { return $false }
+    $ps = [powershell]::Create()
+    $null = $ps.AddScript($code.ToString())
+    if ($null -ne $argument) { $null = $ps.AddArgument($argument) }
+    $Jobs[$name] = @{ PS=$ps; Handle=$ps.BeginInvoke() }
+    $true
+}
+$Result = @{ Wifi=@{}; Trace=$null; Dns=$null; Bloat=$null }
+$Hs = @{ State='CHECKING'; Ssid='-'; Band='-'; Clients=0; Max=0; Auto=$Config.AutoHotspot
+         Checked=[datetime]::MinValue; Tried=[datetime]::MinValue }
+function Receive-Work {
+    foreach ($name in @($Jobs.Keys)) {
+        $j = $Jobs[$name]
+        if (-not $j.Handle.IsCompleted) { continue }
+        $r = $null
+        try { $out = @($j.PS.EndInvoke($j.Handle)); if ($out.Count) { $r = $out[-1] } } catch {}
+        $j.PS.Dispose(); $Jobs.Remove($name)
+        if ($null -eq $r) { Log "$name task failed" red; continue }
+        switch ($name) {
+            'Hotspot' {
+                foreach ($k in 'State','Ssid','Band','Clients','Max') { if ($r.ContainsKey($k)) { $Hs[$k] = $r[$k] } }
+                if ($r.Result) { Log "Hotspot command: $($r.Result)" $(if ($r.Result -eq 'Success') {'green'} else {'red'}) }
+            }
+            'Wifi'  { $Result.Wifi = $r }
+            'Dns'   { $Result.Dns = $r; Log 'DNS benchmark finished' green }
+            'Bloat' {
+                $Result.Bloat = $r
+                if ($r.Error) { Log "Bufferbloat failed: $($r.Error)" red } else { Log "Bufferbloat grade $($r.Grade)" green }
+            }
+            'Trace' {
+                $Result.Trace = $r
+                $lines = @($r.Hops | ForEach-Object { '{0,2}  {1,-16} {2,8}  replies {3}/3' -f $_.Hop, $_.IP, (Ms $_.Ms), $_.Ok })
+                Set-Content -Path (Join-Path $LogDir ('trace_{0:yyyyMMdd_HHmmss}.txt' -f (Get-Date))) -Value (@("Route to $($r.Target)") + $lines)
+                Log 'Route trace saved to log folder' cyan
+            }
+        }
+    }
+}
+$script:LastTrace = [datetime]::MinValue
+function Start-Trace {
+    if (Start-Work 'Trace' $TraceWork (Primary).Address) { $script:LastTrace = Get-Date; Log 'Tracing route...' cyan }
+}
+function Schedule-Work {
+    $now = Get-Date
+    if (($now - $Hs.Checked).TotalSeconds -ge $Config.HotspotCheckSec) {
+        $Hs.Checked = $now
+        Update-Adapter
+        if ($Net.Type -eq 'Wireless80211') { $null = Start-Work 'Wifi' $WifiWork $null } else { $Result.Wifi = @{} }
+        $action = 'check'
+        if ($Hs.Auto -and $Hs.State -eq 'OFF' -and ($now - $Hs.Tried).TotalSeconds -ge $Config.HotspotCooldownSec) { $action = 'start' }
+        if ((Start-Work 'Hotspot' $HotspotWork $action) -and $action -eq 'start') { $Hs.Tried = $now; Log 'Hotspot off - restarting' yellow }
+    }
+    if ($Config.AutoTrace -and -not $Jobs.ContainsKey('Bloat') -and (Primary).High -ge $Config.TraceAfterSpikes -and
+        ($now - $script:LastTrace).TotalSeconds -ge $Config.TraceCooldownSec) { Start-Trace }
+}
+#endregion
+
+#region Screens
+function Show-Dashboard($L) {
+    $L.Add((Section 'LIVE LATENCY'))
+    $L.Add((Row (C ('  {0,-12}{1,-16}{2,8}{3,9}{4,9}{5,10}{6,8}' -f 'TARGET','ADDRESS','NOW','AVG','P95','JITTER','LOSS') dim)))
+    foreach ($t in $script:Targets) {
+        $s = Stats $t
+        $col = if ($null -eq $t.Last) { 'red' } else { MsColor $t.Last $t.Limit }
+        $nowText = if ($null -ne $t.Last) { Ms $t.Last } elseif ($t.Down) { 'DOWN' } else { '--' }
+        $L.Add((Row ((C "$($Gl.Dot) " $col) + (C ('{0,-12}' -f $t.Name) white -Bold) + (C ('{0,-16}' -f $t.Address) gray) +
+            (C ('{0,8}' -f $nowText) $col -Bold) + (C ('{0,9}' -f (Ms $s.Avg)) (MsColor $s.Avg $t.Limit)) +
+            (C ('{0,9}' -f (Ms $s.P95)) (MsColor $s.P95 $t.Limit)) + (C ('{0,8:N1}ms' -f $t.Jitter) white) +
+            (C ('{0,7:N1}%' -f $s.Loss) $(if ($s.Loss -gt 1) {'red'} else {'green'})))))
+        $L.Add((Row ('  ' + (Spark $t.History 70 ($t.Limit * 1.5) $t.Limit))))
+    }
+    $p = Primary; $s = Stats $p
+    $score = 0
+    if ($null -ne $s.Avg -and -not $p.Down) {
+        $score = [int][Math]::Max(0, [Math]::Min(100, 100 - [Math]::Max(0, $s.Avg - 20) * 0.4 - $p.Jitter * 1.2 - $s.Loss * 8))
+    }
+    $col = if ($score -ge 80) {'green'} elseif ($score -ge 60) {'yellow'} else {'red'}
+    $fill = [int][Math]::Round($score * 0.4)
+    $d = Diagnose
+    $L.Add((Section 'CONNECTION QUALITY'))
+    $L.Add((Row ((C 'Score       ' gray) + (C ($Gl.Full * $fill) $col) + (C ($Gl.Shade * (40 - $fill)) dim) + (C " $score/100" $col -Bold))))
+    $L.Add((Field 'Diagnosis' $d[0] $d[1]))
+    $L.Add((Section 'BANDWIDTH (this PC adapter)'))
+    foreach ($x in @(@("$($Gl.Down) Download", $Net.Down, $Net.DownHist), @("$($Gl.Up) Upload", $Net.Up, $Net.UpHist))) {
+        $max = [Math]::Max([double]0.1, [double]($x[2] | Measure-Object -Maximum).Maximum)
+        $L.Add((Row ((C ('{0,-12}' -f $x[0]) gray) + (C ('{0,11}  ' -f (Speed $x[1])) white -Bold) + (Spark $x[2] 32 $max 0) + (C ('  peak {0,11}' -f (Speed ($x[2] | Measure-Object -Maximum).Maximum)) gray))))
+    }
+}
+function Show-Network($L) {
+    $L.Add((Section 'ADAPTER'))
+    $L.Add((Field 'Name' $Net.Name))
+    $L.Add((Field 'Type' $(if ($Net.Type -eq 'Wireless80211') {'Wi-Fi'} else {$Net.Type})))
+    $L.Add((Field 'Link speed' ('{0:N0} Mbps' -f $Net.Link)))
+    $L.Add((Field 'Local IP' $Net.IP))
+    $L.Add((Field 'Gateway' $Net.Gateway))
+    $L.Add((Field 'DNS' ($Net.Dns -join ', ')))
+    if ($Net.Type -eq 'Wireless80211') {
+        $L.Add((Section 'WI-FI'))
+        if ($Result.Wifi.Count) {
+            foreach ($k in 'SSID','Signal','Channel','Radio type','Band','Receive rate (Mbps)','Transmit rate (Mbps)') {
+                if ($Result.Wifi[$k]) { $L.Add((Field ($k -replace 'Receive rate \(Mbps\)', 'Rx Mbps' -replace 'Transmit rate \(Mbps\)', 'Tx Mbps') (Clean $Result.Wifi[$k]))) }
+            }
+        } else { $L.Add((Field 'Info' 'Unavailable - turn on Windows Location services' yellow)) }
+    }
+    $L.Add((Section 'MOBILE HOTSPOT'))
+    $L.Add((Field 'State' $Hs.State $(if ($Hs.State -eq 'ON') {'green'} else {'yellow'})))
+    $L.Add((Field 'SSID / Band' "$(Clean $Hs.Ssid) / $($Hs.Band -replace 'TwoPointFourGigahertz','2.4 GHz' -replace 'FiveGigahertz','5 GHz' -replace 'SixGigahertz','6 GHz')"))
+    $L.Add((Field 'Clients' "$($Hs.Clients) / $($Hs.Max)"))
+    $L.Add((Field 'Auto start' $(if ($Hs.Auto) {'ON'} else {'OFF'})))
+}
+function Show-Tools($L) {
+    $L.Add((Section 'BUFFERBLOAT  [F]'))
+    $b = $Result.Bloat
+    if ($Jobs.ContainsKey('Bloat')) { $L.Add((Row (C 'Testing... about 25 seconds' yellow))) }
+    elseif (-not $b) { $L.Add((Row (C 'Press F twice to run (uses internet data)' gray))) }
+    elseif ($b.Error) { $L.Add((Row (C "Failed: $($b.Error)" red))) }
+    else {
+        $L.Add((Field 'Grade' "$($b.Grade)   (+$([int]$b.Add)ms under load, $($b.Time))" cyan))
+        $L.Add((Field 'Idle ping' (Ms $b.Idle)))
+        $L.Add((Field 'Download' ('{0}  at {1:N1} Mbps' -f (Ms $b.Down.Ms), $b.Down.Mbps)))
+        $L.Add((Field 'Upload' ('{0}  at {1:N1} Mbps' -f (Ms $b.Up.Ms), $b.Up.Mbps)))
+    }
+    $L.Add((Section 'DNS BENCHMARK  [D]'))
+    if ($Jobs.ContainsKey('Dns')) { $L.Add((Row (C 'Testing...' yellow))) }
+    elseif (-not $Result.Dns) { $L.Add((Row (C 'Press D to run' gray))) }
+    else {
+        foreach ($r in @($Result.Dns.Rows | Select-Object -First 5)) {
+            $L.Add((Field $(if ($r.Server -in $Net.Dns) {'In use'} else {''}) ('{0,-18}{1,8}   failed {2}/6' -f $r.Server, (Ms $r.Ms), $r.Fail)))
+        }
+    }
+    $L.Add((Section 'ROUTE ANALYZER  [X]'))
+    if ($Jobs.ContainsKey('Trace')) { $L.Add((Row (C 'Tracing... please wait' yellow))) }
+    elseif (-not $Result.Trace) { $L.Add((Row (C 'Press X, or it runs automatically on repeated spikes' gray))) }
+    else {
+        $hops = @($Result.Trace.Hops)
+        $room = [Math]::Max(3, [Console]::WindowHeight - $L.Count - 7)
+        $L.Add((Row (C "Target $($Result.Trace.Target) at $($Result.Trace.Time), full list in log folder" dim)))
+        foreach ($h in @($hops | Select-Object -Last $room)) {
+            $L.Add((Row (C ('{0,3}  {1,-18}{2,8}   replies {3}/3' -f $h.Hop, $h.IP, (Ms $h.Ms), $h.Ok) (MsColor $h.Ms $Config.InternetLimit))))
+        }
+    }
+}
+function Render {
+    $L = New-Object System.Collections.Generic.List[string]
+    $up = (Get-Date) - $StartTime
+    $state = if ($script:Paused) { C ' PAUSED ' paused -Bold } else { C ' LIVE ' live -Bold }
+    $L.Add((Edge $Gl.TL $Gl.TR))
+    $L.Add((Row ((C 'NETWORK TELEMETRY MONITOR ' cyan -Bold) + (C 'PRO v4.0  ' magenta) + $state +
+        (C ('  up {0:00}:{1:00}:{2:00}  {3:HH:mm:ss}' -f [Math]::Floor($up.TotalHours), $up.Minutes, $up.Seconds, (Get-Date)) gray))))
+    $tabs = ''; $i = 1
+    foreach ($n in 'DASHBOARD','NETWORK','TOOLS') {
+        $tabs += $(if ($script:Tab -eq $i) { C " $i $n " tab -Bold } else { C " $i $n " gray }) + '  '; $i++
+    }
+    $L.Add((Row $tabs))
+    switch ($script:Tab) { 1 { Show-Dashboard $L } 2 { Show-Network $L } 3 { Show-Tools $L } }
+    $L.Add((Section 'EVENTS'))
+    $count = if ($script:Tab -eq 1) { 4 } else { 2 }
+    foreach ($i in 0..($count - 1)) {
+        if ($i -lt $Events.Count) { $ev = $Events[$i]; $L.Add((Row ((C "$($ev.Time)  " dim) + (C (Fit $ev.Msg 64) $ev.Color)))) }
+        else { $L.Add((Row)) }
+    }
+    $L.Add((Row (C '[Q]uit [P]ause [R]eset [T]hotspot [A]uto [F]bloat [D]ns [X]trace [L]ogs' cyan)))
+    $L.Add((Edge $Gl.BL $Gl.BR))
+    $max = [Math]::Max(1, [Console]::WindowHeight - 1)
+    $shown = @($L | Select-Object -First $max)
+    [Console]::SetCursorPosition(0, 0)
+    [Console]::Write((($shown | ForEach-Object { "$_$Esc[K" }) -join "`n") + "$Esc[J")
+}
+#endregion
+
+#region Keys and main loop
+$script:Tab = 1; $script:Running = $true; $script:Paused = $false
+$script:Confirm = [datetime]::MinValue
+function Read-Keys {
+    $pressed = $false
+    while ([Console]::KeyAvailable) {
+        $key = "$([Console]::ReadKey($true).Key)"; $pressed = $true
+        switch -Regex ($key) {
+            '^(D|NumPad)([123])$' { $script:Tab = [int]$key.Substring($key.Length - 1) }
+            '^(Q|Escape)$' { $script:Running = $false }
+            '^P$' { $script:Paused = -not $script:Paused }
+            '^R$' { Reset-Targets; $Events.Clear(); Log 'Statistics reset' cyan }
+            '^T$' {
+                if ($Hs.State -eq 'ON') { $action = 'stop'; $Hs.Auto = $false } else { $action = 'start' }
+                if (Start-Work 'Hotspot' $HotspotWork $action) { Log "Hotspot $action requested" cyan }
+                else { Log 'Hotspot busy, try again' yellow }
+            }
+            '^A$' { $Hs.Auto = -not $Hs.Auto; Log "Hotspot auto start: $($Hs.Auto)" cyan }
+            '^F$' {
+                $script:Tab = 3
+                if (-not $Net.Id) { Log 'No network adapter' red }
+                elseif (((Get-Date) - $script:Confirm).TotalSeconds -gt 5) { $script:Confirm = Get-Date; Log 'Uses data! Press F again within 5s' yellow }
+                elseif (Start-Work 'Bloat' $BloatWork $Net.Id) { $script:Confirm = [datetime]::MinValue; Log 'Bufferbloat test started' cyan }
+            }
+            '^D$' {
+                $script:Tab = 3
+                $servers = @(@($Net.Dns) + '8.8.8.8','1.1.1.1','9.9.9.9','208.67.222.222' | Where-Object { $_ } | Select-Object -Unique)
+                $null = Start-Work 'Dns' $DnsWork $servers
+            }
+            '^X$' { $script:Tab = 3; Start-Trace }
+            '^L$' { Invoke-Item $LogDir }
+        }
+    }
+    $pressed
+}
+
+$StartTime = Get-Date
+$script:Targets = $null
+Update-Adapter
+Reset-Targets
+Log 'Monitor started' green
+$lastSize = ''
+[Console]::Clear()
+[Console]::Write("$Esc[?25l")
+try {
+    while ($script:Running) {
+        $round = [Diagnostics.Stopwatch]::StartNew()
+        $size = "$([Console]::WindowWidth)x$([Console]::WindowHeight)"
+        if ($size -ne $lastSize) { [Console]::Clear(); $lastSize = $size }
+        Receive-Work
+        if (-not $script:Paused) {
+            Schedule-Work
+            Invoke-PingRound
+            Update-Bandwidth
+            Write-Csv
+        }
+        Render
+        while ($script:Running -and $round.ElapsedMilliseconds -lt $Config.IntervalMs) {
+            if (Read-Keys) { Receive-Work; Render }
+            Start-Sleep -Milliseconds 40
+        }
+    }
+}
+finally {
+    foreach ($j in @($Jobs.Values)) { $null = $j.PS.BeginStop($null, $null) }
+    if ($script:Csv) { $script:Csv.Dispose() }
+    [Console]::Write("$Esc[0m$Esc[?25h")
+    [Console]::Clear()
+    Write-Host "Session ended. Logs: $LogDir" -ForegroundColor Cyan
+}
+#endregion
